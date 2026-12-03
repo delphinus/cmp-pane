@@ -78,10 +78,15 @@ function Pane:gather()
   end)
 end
 
+-- Windows には sh が無い。fast event context では vim.fn.has() を呼べない
+-- ので、読み込んだときに調べておく。
+local is_windows = vim.uv.os_uname().sysname:find "Windows" ~= nil
+
+-- ペインごとにプロセスを起動して内容を取る。sh の無い Windows で使う。
 ---@private
 ---@param panes CmpPanePane[]
 ---@return nil
-function Pane:fetch_panes(panes)
+function Pane:fetch_each(panes)
   if self.cancelled then
     return self.callback()
   end
@@ -104,6 +109,75 @@ function Pane:fetch_panes(panes)
       end
     end)
   end)
+end
+
+-- シェルの引数として渡せるよう ' で囲む。vim.fn.shellescape は fast event
+-- context (vim.system の on_exit) では呼べないので自前で行う。
+---@param s string
+---@return string
+local function quote(s)
+  return "'" .. s:gsub("'", [['\'']]) .. "'"
+end
+
+---@private
+---@param panes CmpPanePane[]
+---@return nil
+function Pane:fetch_panes(panes)
+  if self.cancelled then
+    return self.callback()
+  end
+  if #panes == 0 then
+    return self.callback()
+  end
+  if is_windows then
+    return self:fetch_each(panes)
+  end
+  -- ペインごとに vim.system でプロセスを起動すると、macOS では起動のたびに
+  -- メインループが数ミリ秒止まる。kitty のウィンドウが 30 個あれば 200 ミリ秒
+  -- 近く止まり、そのあいだは入力も描画も待たされる。そこでシェルを 1 つだけ
+  -- 起動し、その中で各ペインの内容を並列に取って、ペインごとのファイルに書か
+  -- せる。
+  local dir = vim.uv.fs_mkdtemp(vim.fs.joinpath(vim.uv.os_tmpdir(), "cmp-pane.XXXXXX"))
+  if not dir then
+    return self.callback()
+  end
+  local exe = self:executable()
+  local lines = vim
+    .iter(ipairs(panes))
+    ---@param i integer
+    ---@param pane CmpPanePane
+    :map(function(i, pane)
+      local cmd = vim.iter(self.backend.text_cmd(exe, pane.id)):map(quote):join " "
+      return ("%s > %s 2>/dev/null &"):format(cmd, quote(vim.fs.joinpath(dir, tostring(i))))
+    end)
+    :totable()
+  table.insert(lines, "wait")
+  local ok, err = pcall(vim.system, { "sh", "-c", table.concat(lines, "\n") }, {}, function()
+    -- 打ち切られていても一時ディレクトリは片付ける。シェルは止めずに終わる
+    -- のを待つ (止めても中で起動したプロセスは残り、ファイルを書き続ける)。
+    local word_map = {}
+    for i, pane in ipairs(panes) do
+      local path = vim.fs.joinpath(dir, tostring(i))
+      local f = io.open(path)
+      if f then
+        local content = f:read "*a"
+        f:close()
+        if not self.cancelled then
+          self:parse_pane(pane, word_map, content)
+        end
+      end
+      os.remove(path)
+    end
+    vim.uv.fs_rmdir(dir)
+    if not self.cancelled then
+      self.callback(word_map)
+    end
+  end)
+  if not ok then
+    log(("[cmp_pane] failed to spawn: %s"):format(err))
+    vim.uv.fs_rmdir(dir)
+    self.callback()
+  end
 end
 
 ---@private
